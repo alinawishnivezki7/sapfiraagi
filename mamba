@@ -1,0 +1,145 @@
+import torch
+import pandas as pd
+from transformers import AutoTokenizer
+from mamba_ssm.models.mixer_seq_simple import MambaLMHeadModel
+from torch.profiler import profile, ProfilerActivity
+
+# -----------------------------------------------------
+# Device
+# -----------------------------------------------------
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# -----------------------------------------------------
+# Load pretrained Mamba
+# -----------------------------------------------------
+
+model_name = "state-spaces/mamba-2.8b"
+
+tokenizer = AutoTokenizer.from_pretrained(model_name)
+
+model = MambaLMHeadModel.from_pretrained(
+    model_name,
+    device=device,
+    dtype=torch.float16
+)
+
+model.eval()
+
+# -----------------------------------------------------
+# Summarization function
+# -----------------------------------------------------
+
+@torch.inference_mode()
+def getsummary(
+    text,
+    max_new_tokens=100,
+):
+
+    prompt = f"""
+Summarize the following support ticket.
+
+{text}
+
+Summary:
+"""
+
+    inputs = tokenizer(
+        prompt,
+        return_tensors="pt",
+        truncation=True,
+        max_length=1024
+    ).to(device)
+
+    output = model.generate(
+        **inputs,
+        max_length=inputs.input_ids.shape[1] + max_new_tokens,
+        temperature=0.0,
+        do_sample=False,
+        eos_token_id=tokenizer.eos_token_id
+    )
+
+    generated = tokenizer.decode(
+        output[0],
+        skip_special_tokens=True
+    )
+
+    summary = generated.split("Summary:")[-1].strip()
+
+    return summary
+
+
+# -----------------------------------------------------
+# Single inference profiling
+# -----------------------------------------------------
+
+torch.cuda.synchronize()
+
+with profile(
+    activities=[
+        ProfilerActivity.CPU,
+        ProfilerActivity.CUDA
+    ],
+    record_shapes=True,
+    profile_memory=True
+) as prof:
+
+    summary = getsummary(
+        "Customer reports that VPN authentication fails every morning after logging into Windows."
+    )
+
+torch.cuda.synchronize()
+
+print(summary)
+
+print(
+    prof.key_averages().table(
+        sort_by="cuda_time_total",
+        row_limit=20
+    )
+)
+
+prof.export_chrome_trace("mamba_profile_trace.json")
+
+
+# -----------------------------------------------------
+# Example dataframe
+# -----------------------------------------------------
+
+df = pd.DataFrame({
+    "DESCRIPTION": [
+        "Customer cannot login after password reset.",
+        "VPN disconnects every few minutes.",
+        "Laptop battery drains unusually fast.",
+        "Email attachments cannot be opened.",
+        "Printer is offline in the finance department."
+    ]
+})
+
+new_df = df.copy()
+
+torch.cuda.synchronize()
+
+with profile(
+    activities=[
+        ProfilerActivity.CPU,
+        ProfilerActivity.CUDA
+    ],
+    record_shapes=True,
+    profile_memory=True
+) as prof_df:
+
+    new_df["summary"] = new_df["DESCRIPTION"].apply(getsummary)
+
+torch.cuda.synchronize()
+
+print(new_df)
+
+print(
+    prof_df.key_averages().table(
+        sort_by="cuda_time_total",
+        row_limit=20
+    )
+)
+
+prof_df.export_chrome_trace("mamba_dataframe_trace.json")
